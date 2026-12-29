@@ -1,13 +1,14 @@
 id = "hayyaun/shipyard"
 name = "Shipyard — Workspaces"
-version = "1.2.0"
+version = "1.2.1"
 plugin_api = 43
 author = "Ishan0121 (upstream), Hayyan Hami (local fork)"
 license = "MIT"
 icon = "ship"
 description = "Unified Docker and Podman manager for Wayland: compose stacks, atomic containers, and asset pruning."
 tags = ["development", "system", "utility", "panel"]
-dependencies = ["docker", "setsid", "python3"]
+# Listing metadata: Python 3 and Dwork >= 0.7.0 are only required for Workspaces.
+dependencies = ["docker", "setsid", "python3", "dwork"]
 
 # --- Plugin Settings ---
 [[setting]]

@@ -32,9 +32,12 @@ def read(path, default=None):
         return default
 
 
-def base_dir():
+def base_dir(*, create=True):
     root = Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")) / "hayyaun-shipyard-dwork"
-    root.mkdir(mode=0o700, exist_ok=True)
+    if create:
+        root.mkdir(mode=0o700, exist_ok=True)
+    elif not root.exists():
+        return None
     info = root.lstat()
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
         raise ValueError("Invalid private operation directory")
@@ -47,9 +50,7 @@ def current(root):
     return root / sid if isinstance(sid, str) and re.fullmatch(r"[0-9a-f]{32}", sid) else None
 
 
-def make_command(action, name, source):
-    if action not in {"up", "switch", "down", "lock", "unlock", "register"}:
-        raise ValueError("Unsupported action")
+def resolve_dwork(source):
     executable = shutil.which("dwork")
     user_launcher = Path.home() / ".local/bin/dwork"
     if not executable and user_launcher.is_file() and os.access(user_launcher, os.X_OK):
@@ -59,7 +60,22 @@ def make_command(action, name, source):
     elif source and Path(source).expanduser().is_file():
         command = [sys.executable, "-B", str(Path(source).expanduser().resolve())]
     else:
-        raise ValueError("Dwork executable unavailable")
+        raise ValueError("Dwork executable unavailable; Workspaces requires Dwork 0.7.0 or newer")
+    try:
+        result = subprocess.run([*command, "--version"], stdin=subprocess.DEVNULL,
+                                capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        raise ValueError("Could not check the installed Dwork version") from None
+    match = re.fullmatch(r"dwork\s+(\d+)\.(\d+)\.(\d+)", result.stdout.strip())
+    if result.returncode or not match or tuple(map(int, match.groups())) < (0, 7, 0):
+        raise ValueError("Workspaces requires Dwork 0.7.0 or newer; upgrade before using native operations")
+    return command
+
+
+def make_command(action, name, source):
+    if action not in {"up", "switch", "down", "lock", "unlock", "register"}:
+        raise ValueError("Unsupported action")
+    command = resolve_dwork(source)
     if action == "register":
         directory = Path(name).expanduser().resolve(strict=True)
         if not directory.is_dir():
@@ -71,6 +87,27 @@ def make_command(action, name, source):
     if action in {"up", "switch"}:
         command.append("--confirm-plan")
     return command, str(Path.home())
+
+
+def add_selected(root, directory, source):
+    """Fast one-shot registration, with the same version gate and operation lock."""
+    command, cwd = make_command("register", directory, source)
+    fd = os.open(root / "operation.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ValueError("A Dwork operation is already running") from None
+        try:
+            res = subprocess.run(command, cwd=cwd, stdin=subprocess.DEVNULL,
+                                 capture_output=True, text=True, timeout=12)
+        except subprocess.TimeoutExpired:
+            raise ValueError("Registration timed out; refresh the workspace list before retrying") from None
+        if res.returncode:
+            raise ValueError(res.stderr.strip() or res.stdout.strip() or "Dwork registration failed")
+        return {"registered": True}
+    finally:
+        os.close(fd)
 
 
 def start(root, action, name, source):
@@ -170,13 +207,16 @@ def answer(root, sid, token, approve):
 
 
 def main(argv):
+    if argv == ["status"]:
+        root = base_dir(create=False)
+        print(json.dumps(status(root) if root is not None else {"running": False}, ensure_ascii=True)); return 0
     root = base_dir()
     if argv[:1] == ["worker"]:
         worker(root, argv[1], int(argv[2]), argv[3], argv[4:]); return 0
     if argv[:1] == ["start"] and len(argv) == 4:
         result = start(root, *argv[1:])
-    elif argv == ["status"]:
-        result = status(root)
+    elif argv[:1] == ["add"] and len(argv) == 3:
+        result = add_selected(root, *argv[1:])
     elif argv[:1] == ["answer"] and len(argv) == 4 and argv[3] in {"yes", "no"}:
         result = answer(root, argv[1], argv[2], argv[3] == "yes")
     else:
