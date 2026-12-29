@@ -1,0 +1,10 @@
+[[plugin]]
+id = "hayyaun/shipyard"
+name = "Shipyard — Workspaces"
+version = "1.2.0"
+author = "Ishan0121 (upstream), Hayyan Hami (local fork)"
+description = "Unified Docker and Podman manager for Wayland: compose stacks, atomic containers, and asset pruning."
+license = "MIT"
+plugin_api = 43
+icon = "ship"
+tags = ["development", "system", "utility", "panel"]
