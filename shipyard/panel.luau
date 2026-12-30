@@ -37,6 +37,9 @@ local workspaceSearch = ""
 local workspaceSample = false
 local workspaceGeneration = 0
 local startWorkspaceNative
+local pollWorkspaceNative
+local workspaceOperationUnknown = true
+local workspacePromptAnswering = nil
 local workspaceNotice = nil
 local workspaceNative = nil
 local workspaceNativePolling = false
@@ -60,7 +63,7 @@ local function openPluginSettings()
 end
 
 local function sendCommand(action, payload)
-  if (workspaceNativeStarting or workspaceNativePolling or (workspaceNative and workspaceNative.running)) and action ~= "refresh" then return end
+  if (workspaceNativeStarting or (workspaceNative and workspaceNative.running)) and action ~= "refresh" then return end
   cmdNonce += 1
   local cmd = { action = action, _n = cmdNonce }
   if type(payload) == "table" then
@@ -1589,10 +1592,122 @@ end
 -- Master Render Routine
 -- ---------------------------------------------------------------------------
 
--- Read-only Dwork workspace browser. The CLI remains the policy owner.
--- No command here may register, start, stop, switch, or acquire a mutation lock.
-local function quoteArgument(value)
-  return "'" .. tostring(value):gsub("'", "'\\''") .. "'"
+-- Optional Dwork workspace browser. The standalone plugin owns its CLI,
+-- operation state, confirmation protocol and all lifecycle policy.
+local workspaceIpc = (function()
+--!nonstrict
+-- Reference client for other Noctalia plugins. No Python or Dwork invocation.
+-- Call request(method, params, cb); drive tick() from your existing update().
+-- Callbacks receive (result, error), where error is {code, message} or nil.
+local client = {}
+local pending = {}
+local outstanding = 0
+local limit = 8
+local timeoutMs = 35000
+local function errorValue(code, message) return {code=code,message=message} end
+local function settle(id, result, err)
+  local job = pending[id]
+  if not job then return end
+  pending[id] = nil
+  outstanding = outstanding - 1
+  job.callback(result, err)
+end
+
+function client.request(method, params, callback)
+  local runtime = noctalia.getenv("XDG_RUNTIME_DIR")
+  if type(runtime)~="string" or runtime:sub(1,1)~="/" then callback(nil,errorValue("runtime_unavailable","XDG_RUNTIME_DIR unavailable")); return false end
+  if outstanding>=limit then callback(nil,errorValue("busy","Too many pending requests")); return false end
+  outstanding = outstanding+1
+  -- procfs reports size zero; use cat to read its kernel-generated UUID.
+  local accepted = noctalia.runAsync({"cat", "/proc/sys/kernel/random/uuid"},function(res)
+    local raw = res and res.exitCode == 0 and res.stdout
+    local id = type(raw)=="string" and raw:gsub("[%s%-]","") or ""
+    if #id~=32 or not id:match("^[a-f0-9]+$") or pending[id] then
+      outstanding=outstanding-1; callback(nil,errorValue("request_id","Could not generate request ID")); return
+    end
+    local payload = noctalia.json.encode({version=1,id=id,method=method,params=params or {}})
+    if type(payload)~="string" then outstanding=outstanding-1; callback(nil,errorValue("invalid_request","Could not encode request")); return end
+    pending[id]={callback=callback,path=runtime.."/hayyaun-dwork-ipc-v1/"..id..".json",deadline=noctalia.nowMs()+timeoutMs,dispatched=false,reading=false}
+    local launched = noctalia.runAsync({"noctalia","msg","plugin","hayyaun/dwork:service","all","v1",payload},function(res)
+      local job=pending[id]; if not job then return end
+      if not res or res.exitCode~=0 then settle(id,nil,errorValue("unavailable","Dwork plugin is not available")); return end
+      job.dispatched=true
+      client.tick()
+    end,5000)
+    if not launched then settle(id,nil,errorValue("busy","Could not dispatch Dwork request")) end
+  end,5000)
+  if not accepted then outstanding=outstanding-1; callback(nil,errorValue("busy","Could not read request ID")); return false end
+  return true
+end
+
+function client.tick()
+  local now=noctalia.nowMs()
+  -- Iterate over a stable key list: a callback can queue another request.
+  local keys={}
+  for id in pairs(pending) do table.insert(keys,id) end
+  for _,id in ipairs(keys) do
+    local job=pending[id]
+    if job then
+      if now>=job.deadline then settle(id,nil,errorValue("timeout","Dwork response timed out; inspect status before retrying mutations"))
+      elseif job.dispatched and not job.reading and noctalia.fileExists(job.path) then
+        job.reading=true
+        local accepted=noctalia.readFileAsync(job.path,function(raw,_err)
+          local current=pending[id]; if not current then return end
+          local ok, response=pcall(noctalia.json.decode,raw or "")
+          if not ok or type(response)~="table" or response.version~=1 or response.id~=id or type(response.ok)~="boolean" then
+            settle(id,nil,errorValue("invalid_response","Invalid Dwork IPC response")); return
+          end
+          noctalia.removeFile(current.path)
+          if response.ok then settle(id,response.result,nil) else settle(id,nil,response.error or errorValue("operation_failed","Dwork request failed")) end
+        end)
+        if not accepted then job.reading=false end
+      end
+    end
+  end
+end
+function client.busy() return outstanding > 0 end
+return client
+end)()
+-- Noctalia panels require explicit tick opt-in; setUpdateInterval alone is
+-- not a panel timer. Poll at most 8 Hz while a request is outstanding only.
+local workspaceIpcTicking = false
+local workspaceIpcLastTick = 0
+local function syncIpcTicks()
+  local enabled = workspacePanelOpen and workspaceIpc.busy()
+  if enabled ~= workspaceIpcTicking then
+    workspaceIpcTicking = enabled
+    panel.setWantsSecondTicks(enabled)
+    panel.setNeedsFrameTick(enabled)
+  end
+end
+
+local function ipcRequest(method, params, callback)
+  local accepted = workspaceIpc.request(method, params, function(result, err)
+    callback(result, err)
+    syncIpcTicks()
+  end)
+  syncIpcTicks()
+  return accepted
+end
+
+function onFrameTick()
+  if not workspaceIpcTicking then return end
+  local now = noctalia.nowMs()
+  if now - workspaceIpcLastTick >= 125 then
+    workspaceIpcLastTick = now
+    workspaceIpc.tick()
+    syncIpcTicks()
+  end
+end
+
+local function ipcError(err, fallback)
+  if type(err) == "table" then
+    if err.code == "disabled" then return tr("workspaces.ipc_disabled") end
+    if err.code == "unavailable" then return tr("workspaces.ipc_missing") end
+    if err.code == "timeout" then return tr("workspaces.ipc_timeout") end
+    if type(err.message) == "string" then return err.message end
+  end
+  return tr(fallback)
 end
 
 local function validCount(value)
@@ -1626,35 +1741,29 @@ local function validateWorkspaceSnapshot(doc)
   return true
 end
 
-local function dworkCommandBase()
-  if getSnapshot().daemon == "podman" then return nil, tr("workspaces.docker_only") end
-  if not noctalia.commandExists("python3") then return nil, tr("workspaces.python_required") end
-  if noctalia.commandExists("dwork") then return "dwork" end
-  if noctalia.fileExists("~/.local/bin/dwork") then return '"$HOME/.local/bin/dwork"' end
-  local entry = noctalia.getConfig("dwork_source_entry")
-  if type(entry) ~= "string" or entry == "" then return nil, tr("workspaces.not_installed") end
-  local arg = entry:sub(1,2) == "~/" and ('"$HOME"/' .. quoteArgument(entry:sub(3))) or quoteArgument(entry)
-  return "python3 -B " .. arg
-end
-
-local function supportsDworkVersion(output)
-  local major, minor, patch = tostring(output or ""):match("^%s*dwork%s+(%d+)%.(%d+)%.(%d+)%s*$")
-  if not major then return false end
-  return tonumber(major) > 0 or tonumber(minor) >= 7
-end
-
--- The optional frontend protocol starts in 0.7.0. Older observers might still
--- return schema v1, but must never receive our native operation requests.
+-- Capability discovery is read-only and works even when external IPC is off.
 local function probeDwork(ready, unavailable)
-  local base, reason = dworkCommandBase()
-  if not base then unavailable(reason); return end
-  local launched = noctalia.runAsync(base .. " --version", function(res)
+  if getSnapshot().daemon == "podman" then unavailable(tr("workspaces.docker_only")); return end
+  ipcRequest("capabilities", {}, function(doc, err)
     if getSnapshot().daemon == "podman" then unavailable(tr("workspaces.docker_only"))
-    elseif not res or res.exitCode ~= 0 then unavailable(tr("workspaces.version_check_failed"))
-    elseif not supportsDworkVersion(res.stdout) then unavailable(tr("workspaces.minimum_version"))
-    else ready(base) end
-  end, 5000)
-  if not launched then unavailable(tr("workspaces.version_check_failed")) end
+    elseif err then unavailable(ipcError(err, "workspaces.ipc_missing"))
+    elseif type(doc) ~= "table" or doc.plugin ~= "hayyaun/dwork" or doc.version ~= 1
+        or type(doc.methods) ~= "table" or type(doc.actions) ~= "table" then unavailable(tr("workspaces.ipc_incompatible"))
+    elseif doc.external_enabled ~= true then unavailable(tr("workspaces.ipc_disabled"))
+    elseif doc.available ~= true then unavailable(tr("workspaces.minimum_version"))
+    else
+      local methods, actions = {}, {}
+      for _, m in ipairs(doc.methods) do methods[m] = true end
+      for _, a in ipairs(doc.actions) do actions[a] = true end
+      for _, m in ipairs({"workspaces.list","workspaces.scan","workspaces.add","operation.start","operation.status","operation.answer"}) do
+        if not methods[m] then unavailable(tr("workspaces.ipc_incompatible")); return end
+      end
+      for _, a in ipairs({"start","switch","stop","lock","unlock"}) do
+        if not actions[a] then unavailable(tr("workspaces.ipc_incompatible")); return end
+      end
+      ready()
+    end
+  end)
 end
 
 local function sameWorkspace(a, b)
@@ -1688,19 +1797,18 @@ local function restoreWorkspaceCache()
   if validateWorkspaceSnapshot(cache) then workspaceRows = cache.workspaces; workspaceDocker = cache.docker end
 end
 
-local function refreshWorkspaceMetrics(base, generation)
+local function refreshWorkspaceMetrics(generation)
   local needed = false
   for _, row in ipairs(workspaceRows) do
     if type(row.containers) == "table" and row.containers.running > 0 then needed = true; break end
   end
   if not needed then workspaceMetricLoading = false; return end
   workspaceMetricLoading = true
-  local started = noctalia.runAsync(base .. " list --json --metrics", function(res)
+  ipcRequest("workspaces.list", {metrics=true}, function(doc, err)
     if generation ~= workspaceGeneration then return end
     if getSnapshot().daemon == "podman" then render(); return end
     workspaceMetricLoading = false
-    local ok, doc = pcall(noctalia.json.decode, res and res.stdout or "")
-    if res and res.exitCode == 0 and ok and validateWorkspaceSnapshot(doc) then
+    if not err and validateWorkspaceSnapshot(doc) then
       for _, row in ipairs(workspaceRows) do
         row.container_metrics = nil
         for _, observed in ipairs(doc.workspaces) do
@@ -1714,8 +1822,7 @@ local function refreshWorkspaceMetrics(base, generation)
       cacheWorkspaces()
     end
     render()
-  end, 15000)
-  if not started then workspaceMetricLoading = false; workspaceMetricError = true end
+  end)
 end
 
 local function refreshWorkspaces(force)
@@ -1725,6 +1832,7 @@ local function refreshWorkspaces(force)
   local generation = workspaceGeneration
   workspaceError = nil
   workspaceCompatible = false
+  workspaceOperationUnknown = true
   workspaceMetricError = false
   workspaceMetricLoading = false
   workspaceLoading = true
@@ -1738,17 +1846,17 @@ local function refreshWorkspaces(force)
     if workspaceDefaultOpen and currentTab == "workspaces" and not workspaceScan then currentTab = "stacks" end
     render()
   end
-  probeDwork(function(base)
+  probeDwork(function()
     if generation ~= workspaceGeneration then return end
+    if workspacePanelOpen and not workspaceSample then pollWorkspaceNative() end
     -- Keep cached rows visible while retrieving the cheap inventory. No native
     -- action is enabled until version and status have both been validated.
-    local started = noctalia.runAsync(base .. " list --json", function(res)
+    ipcRequest("workspaces.list", {metrics=false}, function(doc, err)
       if generation ~= workspaceGeneration then return end
       if getSnapshot().daemon == "podman" then render(); return end
       workspaceLoading = false
-      local ok, doc = pcall(noctalia.json.decode, res and res.stdout or "")
-      if not res or res.exitCode ~= 0 then workspaceError = tr("workspaces.command_failed")
-      elseif not ok or not validateWorkspaceSnapshot(doc) then workspaceError = tr("workspaces.invalid_response")
+      if err then workspaceError = ipcError(err, "workspaces.command_failed")
+      elseif not validateWorkspaceSnapshot(doc) then workspaceError = tr("workspaces.invalid_response")
       else
         for _, row in ipairs(doc.workspaces) do
           for _, old in ipairs(workspaceRows) do
@@ -1760,11 +1868,10 @@ local function refreshWorkspaces(force)
         workspaceRows = doc.workspaces
         workspaceDocker = doc.docker
         cacheWorkspaces()
-        refreshWorkspaceMetrics(base, generation)
+        refreshWorkspaceMetrics(generation)
       end
       render()
-    end, 10000)
-    if not started then workspaceLoading = false; workspaceError = tr("workspaces.command_failed") end
+    end)
     render()
   end, unavailable)
   render()
@@ -1775,7 +1882,7 @@ end
 -- on the live plan; no "yes" is injected by the plugin.
 local workspaceActions = { up = true, switch = true, down = true, lock = true, unlock = true }
 local function beginWorkspaceOperation(action, name)
-  if workspaceSample or not workspaceCompatible or workspaceLoading or workspaceError or workspaceNativeStarting
+  if workspaceSample or not workspaceCompatible or workspaceLoading or workspaceError or workspaceNativeStarting or workspaceNativePolling or workspaceOperationUnknown
       or getSnapshot().daemon == "podman"
       or (workspaceNative and workspaceNative.running) or getSnapshot().busy or not workspaceActions[action]
       or type(name) ~= "string" or name == "" or name:sub(1,1) == "-" then return end
@@ -1789,91 +1896,121 @@ local function beginWorkspaceOperation(action, name)
   startWorkspaceNative(action, name)
 end
 
--- Native Dwork operation transport. One short-lived worker, no terminal or
--- independent policy logic. Poll only while this panel is visible and busy.
-local function runnerArgs(action, ...)
-  local dir = noctalia.pluginDir()
-  if type(dir) ~= "string" or not noctalia.commandExists("python3") then return nil end
-  local args = {"python3", "-B", dir .. "/workspace_runner.py", action}
-  for _, value in ipairs({...}) do table.insert(args, tostring(value)) end
-  return args
+-- A single shared operation belongs to the standalone Dwork plugin.
+-- Never retry a mutation automatically, even if its IPC reply is lost.
+local ipcActions = {up="start", switch="switch", down="stop", lock="lock", unlock="unlock"}
+local uiActions = {start="up", switch="switch", stop="down", lock="lock", unlock="unlock"}
+local function validOperation(state)
+  if type(state) ~= "table" or type(state.running) ~= "boolean" then return false end
+  if state.id == nil then return not state.running and state.error == nil and state.exit_code == nil end
+  if type(state.id) ~= "string" or type(state.name) ~= "string" or not uiActions[state.action] then return false end
+  if state.output ~= nil and type(state.output) ~= "string" then return false end
+  if state.error ~= nil and type(state.error) ~= "string" then return false end
+  if state.prompt ~= nil and (type(state.prompt) ~= "table" or type(state.prompt.id) ~= "string"
+    or type(state.prompt.prompt) ~= "string" or type(state.prompt.pending) ~= "boolean") then return false end
+  return state.running or type(state.exit_code) == "number"
 end
 
-local function pollWorkspaceNative()
-  if workspaceNativePolling or not workspacePanelOpen then return end
-  local args = runnerArgs("status")
-  if not args then return end
+local function localOperation(state)
+  state.action = uiActions[state.action]
+  if state.prompt and not state.prompt.pending then state.prompt = nil end
+  if state.prompt and workspacePromptAnswering == state.prompt.id then state.prompt.responding = true end
+  return state
+end
+
+pollWorkspaceNative = function(delayed)
+  if workspaceNativePolling or not workspacePanelOpen or workspaceSample or getSnapshot().daemon == "podman" then return end
   workspaceNativePolling = true
-  local launched = noctalia.runAsync(args, function(res)
+  ipcRequest("operation.status", {wait=delayed == true}, function(state, err)
     workspaceNativePolling = false
-    if not workspacePanelOpen then return end
-    local ok, state = pcall(noctalia.json.decode, res and res.stdout or "")
-    if not res or not ok or type(state) ~= "table" or res.exitCode ~= 0 then
-      workspaceNotice = tr("workspaces.runner_unavailable")
-      render(); return
+    if not workspacePanelOpen or workspaceSample or getSnapshot().daemon == "podman" then return end
+    if err or not validOperation(state) then
+      workspaceOperationUnknown = true
+      workspaceNotice = ipcError(err, "workspaces.runner_unavailable")
+      if workspaceNative and workspaceNative.running then
+        workspaceNative.running = false
+        workspaceNative.exit_code = nil
+        workspaceNative.error = tr("workspaces.op_unknown")
+        workspaceNative.prompt = nil
+      end
+      render()
+      return
     end
+    workspaceOperationUnknown = false
+    if workspaceNotice == tr("workspaces.ipc_timeout") or workspaceNotice == tr("workspaces.runner_unavailable") then workspaceNotice = nil end
     local wasRunning = workspaceNative and workspaceNative.running
-    if state.running then currentTab = "workspaces"; workspaceSample = false end
-    if state.running or (workspaceNative and workspaceNative.id == state.id) then workspaceNative = state end
-    if wasRunning and not state.running then
+    if state.running or (workspaceNative and workspaceNative.id == state.id and state.id ~= nil) then
+      workspaceNative = localOperation(state)
+      if not state.prompt or state.prompt.id ~= workspacePromptAnswering then workspacePromptAnswering = nil end
+    elseif wasRunning then
+      workspaceNative.running = false
+      workspaceNative.exit_code = nil
+      workspaceNative.error = tr("workspaces.op_unknown")
+      workspaceNative.prompt = nil
+    end
+    render()
+    if not state.running and wasRunning then
       refreshWorkspaces(true)
       if not PREVIEW_ONLY then sendCommand("refresh") end
-    else
-      render()
     end
-  end, 5000)
-  if not launched then workspaceNativePolling = false end
+    if state.running then pollWorkspaceNative(true) end
+  end)
 end
 
 startWorkspaceNative = function(action, name)
-  if workspaceSample or not workspaceCompatible or getSnapshot().daemon == "podman" or workspaceNativeStarting or (workspaceNative and workspaceNative.running) or getSnapshot().busy then return end
-  local args = runnerArgs("start", action, name, noctalia.getConfig("dwork_source_entry") or "")
-  if not args then workspaceNotice = tr("workspaces.runner_unavailable"); render(); return end
+  if workspaceSample or not workspaceCompatible or workspaceOperationUnknown or getSnapshot().daemon == "podman"
+      or workspaceNativeStarting or workspaceNativePolling or (workspaceNative and workspaceNative.running)
+      or getSnapshot().busy or not ipcActions[action] then return end
   workspaceNativeStarting = true
-  workspacePanelOpen = true -- A click proves the panel is visible, including after hot reload.
-  noctalia.setUpdateInterval(500)
+  workspacePanelOpen = true
   workspaceNotice = nil
-  local launched = noctalia.runAsync(args, function(res)
+  ipcRequest("operation.start", {action=ipcActions[action],workspace=name,confirmed=true}, function(state, err)
     workspaceNativeStarting = false
-    local ok, state = pcall(noctalia.json.decode, res and res.stdout or "")
-    if not res or not ok or type(state) ~= "table" or res.exitCode ~= 0 then
-      workspaceNotice = ok and type(state) == "table" and state.error or tr("workspaces.runner_unavailable")
+    if err or not validOperation(state) or not state.id then
+      workspaceOperationUnknown = true
+      workspaceNotice = ipcError(err, "workspaces.runner_unavailable")
+      -- Query status to recover a possibly accepted operation, never resend Start.
+      pollWorkspaceNative()
       render(); return
     end
-    workspaceNative = state
-    workspaceNative.action = action
-    workspaceNative.name = name
-    if state.running then pollWorkspaceNative() else refreshWorkspaces(true) end
+    workspaceNative = localOperation(state)
     render()
-  end, 10000)
-  if not launched then workspaceNativeStarting = false; workspaceNotice = tr("workspaces.runner_unavailable") end
+    if state.running then pollWorkspaceNative() else refreshWorkspaces(true) end
+  end)
   render()
 end
 
 local function answerWorkspacePrompt(approve)
   local state = workspaceNative
   local prompt = state and state.prompt
-  if not state or not state.running or type(prompt) ~= "table" or prompt.responding then return end
-  local args = runnerArgs("answer", state.id, prompt.id, approve and "yes" or "no")
-  if not args then return end
+  if not state or not state.running or type(prompt) ~= "table" or prompt.responding or workspacePromptAnswering then return end
+  workspacePromptAnswering = prompt.id
   prompt.responding = true
   render()
-  local launched = noctalia.runAsync(args, function(res)
-    if res and res.exitCode ~= 0 then workspaceNotice = tr("workspaces.stale_prompt") end
+  ipcRequest("operation.answer", {operation_id=state.id,prompt_id=prompt.id,approve=approve == true}, function(result, err)
+    if err or type(result) ~= "table" or result.answered ~= true then
+      workspaceNotice = ipcError(err, "workspaces.stale_prompt")
+    end
+    workspacePromptAnswering = nil
+    if workspaceNative and workspaceNative.prompt and workspaceNative.prompt.id == prompt.id then workspaceNative.prompt.responding = false end
     pollWorkspaceNative()
-  end, 5000)
-  if not launched then prompt.responding = false; render() end
+    render()
+  end)
 end
 
 local function renderNativeOperation()
   local state = workspaceNative or {running = true, name = "", action = "up", output = ""}
-  local heading = tr("workspaces.action_" .. state.action) .. " — " .. state.name
+  local heading = tr("workspaces.action_" .. (state.action or "up")) .. " — " .. (state.name or "")
   local cancelled = type(state.output) == "string" and state.output:find("Cancelled; nothing changed.", 1, true) ~= nil
-  local statusText = state.running and tr("workspaces.working") or (cancelled and tr("workspaces.cancelled") or (state.exit_code == 0 and tr("workspaces.finished") or tr("workspaces.exit_code", {code = state.exit_code or "?"})))
+  local statusText = state.running and tr("workspaces.working") or (state.exit_code == nil and tr("workspaces.unknown") or (cancelled and tr("workspaces.cancelled") or (state.exit_code == 0 and tr("workspaces.finished") or tr("workspaces.exit_code", {code = state.exit_code or "?"}))))
+  local failure = nil
+  if not state.running and state.exit_code ~= 0 then
+    failure = state.error or (state.output or ""):match("dwork: ([^\n]+)%s*$")
+  end
   local children = {
     ui.row({align = "center", justify = "space_between", gap = 8}, {
       ui.label({text = heading, fontSize = 17, fontWeight = "bold", color = "on_surface", flexGrow = 1}),
-      pill(statusText, "primary/0.18", "primary"),
+      pill(statusText, failure and "error/0.18" or "primary/0.18", failure and "error" or "primary"),
     }),
     ui.scroll({key = "workspace-operation-log", flexGrow = 1, align = "stretch"}, {
       ui.column({fill = "surface_container", radius = 8, padding = 12, align = "stretch"}, {
@@ -1881,6 +2018,8 @@ local function renderNativeOperation()
       }),
     }),
   }
+  if failure then table.insert(children, 2, ui.label({text = failure, color = "error", fontSize = 12, maxLines = 4})) end
+  if state.running and workspaceNotice then table.insert(children, ui.label({text = workspaceNotice, color = "primary", fontSize = 11})) end
   if state.running and state.prompt then
     local prompt = state.prompt
     table.insert(children, ui.column({fill = "surface_container_high", radius = 10, padding = 10, gap = 8, align = "stretch"}, {
@@ -1894,7 +2033,7 @@ local function renderNativeOperation()
     table.insert(children, ui.label({text = tr("workspaces.waiting_progress"), color = "on_surface_variant", fontSize = 11}))
   else
     table.insert(children, ui.row({align = "center", justify = "end"}, {
-      ui.button({text = tr("workspaces.back_to_list"), variant = "primary", onClick = function() workspaceNative = nil; workspaceScan = nil; refreshWorkspaces() end}),
+      ui.button({text = tr("workspaces.back_to_list"), variant = "primary", onClick = function() workspaceNative = nil; workspaceScan = nil; workspaceNotice = nil; render(); refreshWorkspaces(true) end}),
     }))
   end
   return ui.column({key = "workspace-native", flexGrow = 1, gap = 10, align = "stretch"}, children)
@@ -1915,26 +2054,29 @@ local function scanCandidates()
     end
     if #roots == 0 then table.insert(roots,"~/projects") end
   end
-  local quotedRoots = {}
-  for _, path in ipairs(roots) do table.insert(quotedRoots, quoteArgument(path)) end
+  if #roots > 8 then workspaceScan.error = tr("workspaces.scan_roots_limit"); render(); return end
   workspaceScanGeneration += 1
   local generation = workspaceScanGeneration
   workspaceScan.loading = true; workspaceScan.rows = {}; workspaceScan.error = nil
-  probeDwork(function(base)
+  probeDwork(function()
     if generation ~= workspaceScanGeneration or not workspaceScan then return end
-    local launched = noctalia.runAsync(base .. " scan --json -- " .. table.concat(quotedRoots, " "), function(res)
+    ipcRequest("workspaces.scan", {roots=roots}, function(doc, err)
       if generation ~= workspaceScanGeneration or not workspaceScan then return end
       workspaceScan.loading = false
-      local ok, doc = pcall(noctalia.json.decode, res and res.stdout or "")
-      if not res or not ok or type(doc) ~= "table" or doc.schema_version ~= 1 or type(doc.candidates) ~= "table" or res.exitCode ~= 0 then
-        workspaceScan.error = tr("workspaces.scan_failed")
+      if err or type(doc) ~= "table" or doc.schema_version ~= 1 or type(doc.candidates) ~= "table" then
+        workspaceScan.error = ipcError(err, "workspaces.scan_failed")
       else
+        local valid = true
+        for _, candidate in ipairs(doc.candidates) do
+          if type(candidate) ~= "table" or type(candidate.path) ~= "string" or candidate.path:sub(1,1) ~= "/"
+              or (candidate.kind ~= "configured" and candidate.kind ~= "compose") then valid = false; break end
+        end
+        if not valid then workspaceScan.error = tr("workspaces.scan_failed"); render(); return end
         workspaceScan.rows = doc.candidates
         if type(doc.errors) == "table" and #doc.errors > 0 then workspaceScan.error = tr("workspaces.scan_partial") end
       end
       render()
-    end, 60000)
-    if not launched then workspaceScan.loading = false; workspaceScan.error = tr("workspaces.scan_failed") end
+    end)
     render()
   end, function(reason)
     if generation ~= workspaceScanGeneration or not workspaceScan then return end
@@ -1945,32 +2087,39 @@ end
 
 local function addScanCandidate(path)
   local scan = workspaceScan
-  if not scan or scan.loading or scan.adding or workspaceSample or getSnapshot().daemon == "podman" or workspaceNativeStarting
+  if not scan or scan.loading or scan.adding or workspaceSample or getSnapshot().daemon == "podman" or workspaceNativeStarting or workspaceNativePolling or workspaceOperationUnknown or not workspaceCompatible
       or (workspaceNative and workspaceNative.running) or getSnapshot().busy then return end
   local found = false
   for _, candidate in ipairs(scan.rows) do if candidate.path == path then found = true; break end end
   if not found then return end
-  local args = runnerArgs("add", path, noctalia.getConfig("dwork_source_entry") or "")
-  if not args then scan.error = tr("workspaces.python_required"); render(); return end
   scan.adding = path
   scan.error = nil
   local generation = workspaceScanGeneration
-  local started = noctalia.runAsync(args, function(res)
+  ipcRequest("workspaces.add", {path=path,confirmed=true}, function(doc, err)
     if generation ~= workspaceScanGeneration or workspaceScan ~= scan then return end
     scan.adding = nil
-    if res and res.exitCode == 0 then
+    if not err and type(doc) == "table" and doc.registered == true then
       local remaining = {}
       for _, row in ipairs(scan.rows) do if row.path ~= path then table.insert(remaining, row) end end
       scan.rows = remaining
-      scan.notice = tr("workspaces.added")
+      if #remaining == 0 then
+        -- The last successful Add completes this scan. Return to the live list
+        -- and clear any old search so the newly registered workspace is visible.
+        workspaceScan = nil
+        workspaceScanGeneration = workspaceScanGeneration + 1
+        workspaceSearch = ""
+        workspaceNotice = tr("workspaces.added")
+      else
+        -- Keep the scan open when more candidates can still be selected.
+        scan.notice = tr("workspaces.added")
+      end
       refreshWorkspaces(true)
     else
-      local ok, doc = pcall(noctalia.json.decode, res and res.stdout or "")
-      scan.error = ok and type(doc) == "table" and doc.error or tr("workspaces.add_failed")
+      scan.error = ipcError(err, "workspaces.add_failed")
+      if type(err) == "table" and err.code == "timeout" then scan.rows = {}; refreshWorkspaces(true) end
     end
     render()
-  end, 20000)
-  if not started then scan.adding = nil; scan.error = tr("workspaces.add_failed") end
+  end)
   render()
 end
 
@@ -1990,7 +2139,7 @@ local function renderWorkspaceScan()
           ui.label({text = path, maxLines = 1, color = "on_surface_variant", fontSize = 11}),
         }),
         pill(candidate.kind == "configured" and "dwork.yml" or "Compose", "surface_container_highest", "on_surface_variant"),
-        ui.button({text = scan.adding == path and tr("workspaces.adding") or tr("workspaces.add"), variant = "outline", controlSize = "sm", enabled = not scan.adding and not scan.loading, onClick = function() addScanCandidate(path) end}),
+        ui.button({text = scan.adding == path and tr("workspaces.adding") or tr("workspaces.add"), variant = "outline", controlSize = "sm", enabled = not scan.adding and not scan.loading and workspaceCompatible and not workspaceNativePolling and not workspaceOperationUnknown and not workspaceNativeStarting and not (workspaceNative and workspaceNative.running), onClick = function() addScanCandidate(path) end}),
       }))
     end
   end
@@ -2067,6 +2216,18 @@ local function workspaceStatus(w)
   return w.status, false -- Preserve additive/unknown status values without guessing.
 end
 
+-- Dwork resolves and validates the icon. Old CLI snapshots lack display metadata;
+-- keep the same compact fallback for missing, stale or malformed values.
+local function workspaceIcon(w)
+  local icon = type(w.display) == "table" and w.display.icon or nil
+  local root = type(w.path) == "string" and w.path:gsub("/+$", "") or ""
+  if type(icon) == "string" and root ~= "" and icon:sub(1, #root + 1) == root .. "/"
+      and not icon:find("/../", 1, true) and noctalia.fileExists(icon) then
+    return ui.image({path = icon, width = 28, height = 28, fit = "contain", radius = 4})
+  end
+  return ui.glyph({name = "folder-code", size = 25, color = "on_surface_variant"})
+end
+
 local function workspaceCard(w, index)
   local label, active = workspaceStatus(w)
   local protected, configLocked, kept = 0, 0, 0
@@ -2117,7 +2278,7 @@ local function workspaceCard(w, index)
     table.insert(metrics, pill(tr("workspaces.container_usage", {cpu = string.format("%.1f%%", usage.cpu_percent), ram = string.format("%.1f MiB", usage.memory_bytes / 1048576)}), "surface_container_highest", "on_surface_variant", tr("workspaces.container_usage_tip")))
   end
   local controls = {}
-  local canPlan = not workspaceSample and workspaceCompatible and getSnapshot().daemon ~= "podman" and not workspaceLoading and not workspaceError and not workspaceNativeStarting and not (workspaceNative and workspaceNative.running) and not getSnapshot().busy
+  local canPlan = not workspaceSample and workspaceCompatible and getSnapshot().daemon ~= "podman" and not workspaceLoading and not workspaceError and not workspaceNativeStarting and not workspaceNativePolling and not workspaceOperationUnknown and not (workspaceNative and workspaceNative.running) and not getSnapshot().busy
   local canStart = canPlan and w.directory_available and w.status ~= "different_target" and w.status ~= "docker_unavailable"
   for _, action in ipairs({{"up", "player-play", canStart}, {"switch", "arrows-exchange", canStart}, {"down", "player-stop", canPlan}, {w.temporary_locked and "unlock" or "lock", w.temporary_locked and "lock-open" or "lock", canPlan}}) do
     local key = action[1]
@@ -2127,6 +2288,7 @@ local function workspaceCard(w, index)
     ui.row({ gap = 10, align = "center", justify = "space_between" }, {
     ui.row({ align = "center", gap = 10, flexGrow = 1 }, {
       statusDot(statusColor, label),
+      workspaceIcon(w),
       ui.column({ gap = 2, flexGrow = 1 }, {
         ui.row({ gap = 6, align = "center" }, nameChildren),
         ui.label({ text = secondary, color = "on_surface_variant", fontSize = 11, maxLines = 1, tooltip = secondary }),
@@ -2143,7 +2305,7 @@ local function renderWorkspacesTab()
   if workspaceScan then return renderWorkspaceScan() end
   local rows = workspaceSample and sampleWorkspaces() or workspaceRows
   local toolbar = ui.row({ key = "workspace-toolbar", align = "center", gap = 8, flexGrow = 0 }, {
-    ui.input({ key = "workspace_search", placeholder = tr("workspaces.search"), value = workspaceSearch, glyph = "search", flexGrow = 1, onChange = "onWorkspaceSearch" }),
+    ui.input({ key = "workspace_search", placeholder = tr("workspaces.search"), value = workspaceSearch, flexGrow = 1, onChange = "onWorkspaceSearch" }),
     ui.label({ text = tr("workspaces.count", {count = #rows}), color = "on_surface_variant", fontSize = 11 }),
     workspaceSample and ui.button({ text = tr("workspaces.live_data"), variant = "ghost", controlSize = "sm", onClick = function() workspaceSample = false; workspaceSearch = ""; refreshWorkspaces() end }) or ui.box({width=0,height=0}),
     ui.button({ glyph = "folder-code", text = tr("workspaces.scan"), variant = "outline", controlSize = "sm", enabled = not workspaceSample and workspaceCompatible and not workspaceLoading and not workspaceError, onClick = function() workspaceScan = { root = "", rows = {}, loading = false }; scanCandidates() end }),
@@ -2205,6 +2367,9 @@ end
 function render()
   if PREVIEW_ONLY then renderReadOnlyPreview(); return end
   local snapshot   = getSnapshot()
+  if workspaceNativeStarting or (workspaceNative and workspaceNative.running) then
+    snapshot = table.clone(snapshot); snapshot.busy = true
+  end
   local daemonName = snapshot.daemon or "docker"
   local isPodman   = (daemonName == "podman")
   if isPodman and not workspaceNativeStarting and not (workspaceNative and workspaceNative.running) then
@@ -2279,7 +2444,9 @@ function render()
       tooltip     = snapshot.isScanning and tr("header.scan_all_busy") or (snapshot.busy and (snapshot.activeTask and snapshot.activeTask.title or tr("tasks.in_progress")) or tr("header.scan_all")),
       enabled     = not snapshot.isScanning and not snapshot.busy,
       onClick     = function()
-        if currentTab == "workspaces" and not (workspaceNative and workspaceNative.running) then refreshWorkspaces() end
+        if currentTab == "workspaces" then
+          if workspaceNative and workspaceNative.running then pollWorkspaceNative() else refreshWorkspaces(true) end
+        end
         sendCommand("refresh")
       end,
     }),
@@ -2326,12 +2493,15 @@ function render()
       variant     = isSelected and "primary" or "ghost",
       controlSize = "sm",
       tooltip     = t.id == "workspaces" and isPodman and tr("workspaces.docker_only") or `View {t.label}`,
-      enabled = (t.id ~= "workspaces" or not isPodman) and (not (workspaceNativeStarting or (workspaceNative and workspaceNative.running)) or t.id == "workspaces"),
+      enabled = t.id ~= "workspaces" or not isPodman,
       onClick     = function()
         currentTab       = t.id
         launchModalImage = nil
         workspaceDefaultOpen = false
-        if t.id == "workspaces" then refreshWorkspaces() else render() end
+        if t.id == "workspaces" then
+          render()
+          if workspaceNative and workspaceNative.running then pollWorkspaceNative() else refreshWorkspaces() end
+        else render() end
       end,
     }))
   end
@@ -2446,8 +2616,9 @@ end
 
 function onOpen(context)
   workspacePanelOpen = true
-  noctalia.setUpdateInterval(500)
-  if workspaceNative and workspaceNative.running then pollWorkspaceNative() end
+  syncIpcTicks()
+  -- A completed result is not a sticky modal after closing and reopening.
+  if workspaceNative and not workspaceNative.running then workspaceNative = nil end
   if PREVIEW_ONLY then
     workspaceSample = tostring(context or "") == "sample"
     workspaceSearch = ""
@@ -2456,7 +2627,6 @@ function onOpen(context)
   end
   showCloseButton = noctalia.getSetting("shell.show_close_buttons") ~= false
   noctalia.state.set(KEY_PANEL_OPEN, true)
-  noctalia.setUpdateInterval(1000)
   confirmPending   = nil
   launchModalImage = nil
 
@@ -2464,8 +2634,9 @@ function onOpen(context)
   workspaceSample = ctx == "sample"
   workspaceDefaultOpen = ctx == ""
   workspaceCompatible = false
+  workspaceOperationUnknown = true
   if ctx == "" then
-    currentTab = dworkCommandBase() and "workspaces" or "stacks"
+    currentTab = getSnapshot().daemon ~= "podman" and "workspaces" or "stacks"
   elseif ctx == "sample" or ctx == "workspaces" or ctx == "scan" then
     currentTab = "workspaces"
   elseif ctx == "images" then
@@ -2483,10 +2654,7 @@ function onOpen(context)
     openLaunchModal(imgName)
   end
 
-  if currentTab == "workspaces" and not workspaceSample then
-    pollWorkspaceNative()
-    refreshWorkspaces()
-  end
+  if currentTab == "workspaces" and not workspaceSample then refreshWorkspaces() end
   if ctx == "scan" and getSnapshot().daemon ~= "podman" then workspaceScan = {root = "", rows = {}, loading = false}; scanCandidates() end
   sendCommand("refresh")
   render()
@@ -2494,6 +2662,7 @@ end
 
 function onClose()
   workspacePanelOpen = false
+  syncIpcTicks()
   workspaceScanGeneration += 1
   workspaceScan = nil
   workspaceGeneration += 1
@@ -2507,10 +2676,9 @@ function onClose()
 end
 
 function update()
-  if workspaceNative and workspaceNative.running then
-    workspacePanelOpen = true
-    pollWorkspaceNative()
-  end
+  workspaceIpc.tick()
+  syncIpcTicks()
+  if workspacePanelOpen and not workspaceSample and workspaceNative and workspaceNative.running then pollWorkspaceNative() end
   if PREVIEW_ONLY then return end
   local snap = noctalia.state.get(KEY_SNAPSHOT)
   if snap and snap.activeTask ~= nil then

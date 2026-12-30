@@ -13,17 +13,13 @@ A unified, zero-clutter Docker and Podman manager for Wayland. It bridges the ga
 
 ## Requirements
 
-Install `docker` or `podman` on `PATH`. The original tabs do not require Dwork or Python. The optional Workspaces tab is Docker-only and needs `python3` and `dwork` [version 0.7.0](https://github.com/hayyaun/dwork/releases/tag/v0.7.0) or newer (including a user-local `~/.local/bin/dwork`). The manifest declares these commands for transparency; runtime checks prevent incompatible operations without disabling the original tabs. For compose stack discovery and control, ensure `docker compose` or `podman compose` is installed. `setsid` (from `util-linux`) is used for process group management during long-running tasks.
+Install `docker` or `podman` on PATH. The optional Workspaces tab requires Noctalia 5.8 or newer and the standalone `hayyaun/dwork` plugin with **External plugin integration** enabled. Dwork and Python are dependencies of that plugin, not Shipyard. Compose and setsid remain the stock Shipyard requirements.
 
 ## Workspaces
 
-The Workspaces tab uses the Dwork CLI for its ownership and confirmation rules. Start leaves other projects running; Switch is deliberate; Stop targets one workspace. Scan discovers candidates read-only and Add explicitly registers one directory. The inventory arrives first, while container-only resource usage refreshes separately. See the [integration guide](../README.md).
+Workspaces uses the standalone Dwork plugin's [versioned local IPC](https://github.com/hayyaun/dwork/tree/main/integrations/noctalia/dwork). Start, Switch, Stop, Lock and Unlock relay explicit gestures and live confirmation IDs; Scan is read-only and Add registers one chosen directory. Inventory and container-only CPU/RAM refresh separately. The shared operation is recovered when reopening, results are validated, and lost mutation responses are never retried automatically.
 
-### Workspaces runtime and permissions
-
-Workspaces uses the installed CLI for `--version`, `list --json` (optional `--metrics` separately), and `scan --json`. The Python helper executes expressly selected operations (`up`/`switch` with `--confirm-plan`, `down`, `lock`, `unlock`, or `scan --add PATH`) and relays the CLI’s exact confirmation prompts. No software is downloaded or installed by this integration; it makes no direct network requests. Dwork uses the configured local Docker engine and may perform configured loopback health checks and launch project-owned tasks. The optional source entry is explicitly configured by the user.
-
-The panel caches workspace snapshots in Noctalia state. The Python helper uses a private, user-owned runtime directory under `$XDG_RUNTIME_DIR` (`hayyaun-shipyard-dwork`) for an operation lock, state, prompt/reply JSON and output logs. No new daemon persists or polls in the background when idle. Dwork owns its normal registry and any selected workspace lifecycle changes; stock Shipyard operations are unchanged.
+Workspace cards show optional local project artwork supplied by Dwork. Shipyard does not launch Python or the Dwork CLI, create a private operation runner, or add a background daemon. It reads correlated IPC replies under the local user runtime directory. The opt-in is a trust boundary, not a sandbox; enable only for trusted local plugins. Default-off or missing Dwork does not disable stock tabs.
 
 ## Usage
 
@@ -47,7 +43,6 @@ noctalia msg panel-toggle hayyaun/shipyard:manager
 | --- | --- | --- | --- |
 | `daemon_type` | `select` | `"docker"` | Active container engine (`"docker"` or `"podman"`). |
 | `compose_scan_dirs` | `string_list` | `["~/docker", "~/Projects", "~/Labs", "~/compose"]` | Directories scanned recursively for Compose files. |
-| `dwork_source_entry` | `string` | `""` | Optional trusted local CLI source entry; only used if the installed CLI is absent. |
 | `refresh_interval` | `int` | `3` | Interval in seconds for live container CPU and memory stats while panel is viewed. |
 | `confirm_destructive` | `bool` | `true` | Whether to confirm before removing containers, volumes, networks, or pruning images. |
 | `show_stats` | `bool` | `true` | Bar widget setting: Display live CPU and RAM percentages directly in the status bar. |
